@@ -1,4 +1,22 @@
 services:
+  # ── PostgreSQL Database ──
+  postgres:
+    image: postgres:17-alpine
+    container_name: aniverse-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-aniverse}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+      POSTGRES_DB: ${POSTGRES_DB:-aniverse}
+    volumes:
+      - aniverse-pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-aniverse} -d ${POSTGRES_DB:-aniverse}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # ── AniVerse App ──
   aniverse:
     build:
       context: .
@@ -6,22 +24,18 @@ services:
     container_name: aniverse-app
     restart: unless-stopped
     ports:
-      - "3000:3000"
+      - "${PORT:-3000}:3000"
     environment:
-      - DATABASE_URL=file:/app/data/aniverse.db
+      - DATABASE_URL=postgresql://${POSTGRES_USER:-aniverse}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-aniverse}
       - NODE_ENV=production
       - PORT=3000
       - HOSTNAME=0.0.0.0
-      # Set your public URL for OAuth/next-auth (optional)
       # - NEXTAUTH_URL=https://your-domain.com
       # - NEXTAUTH_SECRET=your-secret-here
-    volumes:
-      # Persist the SQLite database across container restarts
-      - aniverse-data:/app/data
-    # Uncomment to import your existing DB on first run
-    # (place your custom.db in ./db/ before starting)
-    # - ./db/custom.db:/app/data/aniverse.db:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
 
 volumes:
-  aniverse-data:
+  aniverse-pgdata:
     driver: local
