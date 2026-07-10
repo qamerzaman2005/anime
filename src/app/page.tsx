@@ -172,8 +172,8 @@ export default function App() {
       {/* Announcement Banner - hidden on landing page */}
       {!isLandingPage && <AnnouncementBanner />}
 
-      {/* Navbar - hidden on landing/watch/auth pages */}
-      {!isLandingPage && !isWatchPage && <Navbar />}
+      {/* Navbar - hidden on landing/auth pages */}
+      {!isLandingPage && !isAuthPage && <Navbar />}
 
       {/* Main content */}
       <PageRouter />

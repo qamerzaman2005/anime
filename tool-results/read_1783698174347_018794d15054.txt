@@ -1,0 +1,1241 @@
+     1→'use client';
+     2→
+     3→import { useState, useEffect, useRef, useCallback, useMemo } from 'react';
+     4→import { useRouter } from '@/store/router';
+     5→import { useAuth } from '@/store/auth';
+     6→import { usePlayer } from '@/store/player';
+     7→import { Button } from '@/components/ui/button';
+     8→import { Badge } from '@/components/ui/badge';
+     9→import { Skeleton } from '@/components/ui/skeleton';
+    10→import { ScrollArea } from '@/components/ui/scroll-area';
+    11→import { Slider } from '@/components/ui/slider';
+    12→import { Separator } from '@/components/ui/separator';
+    13→import { Progress } from '@/components/ui/progress';
+    14→import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetTrigger } from '@/components/ui/sheet';
+    15→import {
+    16→  Play, Pause, Volume2, VolumeX, Maximize, Minimize, Settings,
+    17→  SkipForward, SkipBack, ChevronLeft, Monitor, PictureInPicture2,
+    18→  ArrowLeft, Server, Gauge, Flag,
+    19→  Repeat, X, PanelRightClose, PanelRightOpen,
+    20→  Star, Calendar, Clock, Film, Heart, BookmarkPlus, BookmarkCheck,
+    21→  Share2, MessageCircle, List, Search, ChevronRight, Eye, Users,
+    22→} from 'lucide-react';
+    23→import { motion, AnimatePresence } from 'framer-motion';
+    24→import Hls from 'hls.js';
+    25→import { VideoReportDialog } from '@/components/player/VideoReportDialog';
+    26→import { CommentSection } from '@/components/social/CommentSection';
+    27→import { toast } from 'sonner';
+    28→import type { Anime, Episode, VideoServer } from '@/types';
+    29→
+    30→const RANGE_SIZE = 100;
+    31→
+    32→export default function WatchPage() {
+    33→  const { route, navigate, goBack } = useRouter();
+    34→  const { user, isAuthenticated } = useAuth();
+    35→  const player = usePlayer();
+    36→  const videoRef = useRef<HTMLVideoElement>(null);
+    37→  const containerRef = useRef<HTMLDivElement>(null);
+    38→  const progressRef = useRef<HTMLDivElement>(null);
+    39→  const hlsRef = useRef<Hls | null>(null);
+    40→  const saveTimerRef = useRef<NodeJS.Timeout | null>(null);
+    41→
+    42→  const [anime, setAnime] = useState<Anime | null>(null);
+    43→  const [episodes, setEpisodes] = useState<Episode[]>([]);
+    44→  const [currentEp, setCurrentEp] = useState<Episode | null>(null);
+    45→  const [servers, setServers] = useState<VideoServer[]>([]);
+    46→  const [activeServer, setActiveServer] = useState<VideoServer | null>(null);
+    47→  const [loading, setLoading] = useState(true);
+    48→  const [showControls, setShowControls] = useState(true);
+    49→  const [showSettings, setShowSettings] = useState(false);
+    50→  const [showEpisodes, setShowEpisodes] = useState(true);
+    51→  const [currentTime, setCurrentTime] = useState(0);
+    52→  const [duration, setDuration] = useState(0);
+    53→  const [volume, setVolume] = useState(1);
+    54→  const [isMuted, setIsMuted] = useState(false);
+    55→  const [playbackSpeed, setPlaybackSpeed] = useState(1);
+    56→  const [isFullscreen, setIsFullscreen] = useState(false);
+    57→  const [isTheater, setIsTheater] = useState(false);
+    58→  const [hoverTime, setHoverTime] = useState<number | null>(null);
+    59→  const [hoverX, setHoverX] = useState(0);
+    60→  const [showReport, setShowReport] = useState(false);
+    61→  const [isPiP, setIsPiP] = useState(false);
+    62→  const [isPlaying, setIsPlaying] = useState(false);
+    63→  const [serverFailed, setServerFailed] = useState(false);
+    64→  const [watchProgress, setWatchProgress] = useState<Map<string, { progress: number; completed: boolean; duration: number }>>(new Map());
+    65→  const [theaterEpisodesVisible, setTheaterEpisodesVisible] = useState(false);
+    66→  const [autoNextCountdown, setAutoNextCountdown] = useState<number | null>(null);
+    67→  const autoNextTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+    68→  const [watchlistStatus, setWatchlistStatus] = useState<string | null>(null);
+    69→  const [mobileEpisodesOpen, setMobileEpisodesOpen] = useState(false);
+    70→  const [epSearchQuery, setEpSearchQuery] = useState('');
+    71→  const [activeRangeIdx, setActiveRangeIdx] = useState(0);
+    72→  const [showDescription, setShowDescription] = useState(false);
+    73→  const [nextEp, setNextEp] = useState<Episode | null>(null);
+    74→  const [prevEp, setPrevEp] = useState<Episode | null>(null);
+    75→
+    76→  // Episode range pagination
+    77→  const ranges = useMemo(() => {
+    78→    if (episodes.length === 0) return [{ start: 1, end: 1 }];
+    79→    const maxEp = Math.max(...episodes.map(e => e.episodeNumber));
+    80→    const totalRanges = Math.ceil(maxEp / RANGE_SIZE);
+    81→    return Array.from({ length: totalRanges }, (_, i) => ({
+    82→      start: i * RANGE_SIZE + 1,
+    83→      end: Math.min((i + 1) * RANGE_SIZE, maxEp),
+    84→    }));
+    85→  }, [episodes]);
+    86→
+    87→  // Filtered episodes for sidebar
+    88→  const filteredEpisodes = useMemo(() => {
+    89→    const range = ranges[activeRangeIdx] || ranges[0];
+    90→    let eps = episodes.filter(e => e.episodeNumber >= range.start && e.episodeNumber <= range.end);
+    91→    if (epSearchQuery.trim()) {
+    92→      const q = epSearchQuery.toLowerCase();
+    93→      eps = episodes.filter(e =>
+    94→        e.episodeNumber.toString().includes(q) ||
+    95→        (e.title && e.title.toLowerCase().includes(q))
+    96→      );
+    97→    }
+    98→    return eps;
+    99→  }, [episodes, activeRangeIdx, ranges, epSearchQuery]);
+   100→
+   101→  // Auto-jump to correct range based on current episode
+   102→  useEffect(() => {
+   103→    if (!currentEp) return;
+   104→    const idx = ranges.findIndex(r => currentEp.episodeNumber >= r.start && currentEp.episodeNumber <= r.end);
+   105→    if (idx >= 0 && idx !== activeRangeIdx) setActiveRangeIdx(idx);
+   106→  }, [currentEp, ranges]);
+   107→
+   108→  // Next/prev episode
+   109→  useEffect(() => {
+   110→    if (!currentEp || !episodes.length) return;
+   111→    const idx = episodes.findIndex(e => e.id === currentEp.id);
+   112→    setNextEp(idx < episodes.length - 1 ? episodes[idx + 1] : null);
+   113→    setPrevEp(idx > 0 ? episodes[idx - 1] : null);
+   114→  }, [currentEp, episodes]);
+   115→
+   116→  // Fetch watch history for episode progress indicators
+   117→  useEffect(() => {
+   118→    if (!isAuthenticated || !user || episodes.length === 0) return;
+   119→    let cancelled = false;
+   120→    fetch('/api/history', { headers: { 'X-User-Id': user.id } })
+   121→      .then(r => r.json())
+   122→      .then(data => {
+   123→        if (cancelled) return;
+   124→        const map = new Map<string, { progress: number; completed: boolean; duration: number }>();
+   125→        for (const h of data) {
+   126→          if (h.episodeId) {
+   127→            map.set(h.episodeId, {
+   128→              progress: h.progress || 0,
+   129→              completed: h.completed || false,
+   130→              duration: h.episode?.duration || 0,
+   131→            });
+   132→          }
+   133→        }
+   134→        setWatchProgress(map);
+   135→      })
+   136→      .catch(() => {});
+   137→    return () => { cancelled = true; };
+   138→  }, [isAuthenticated, user, episodes.length]);
+   139→
+   140→  // Check watchlist status
+   141→  useEffect(() => {
+   142→    if (!isAuthenticated || !user || !anime) return;
+   143→    let cancelled = false;
+   144→    fetch('/api/watchlist', { headers: { 'X-User-Id': user.id } })
+   145→      .then(r => r.json())
+   146→      .then(data => {
+   147→        if (cancelled) return;
+   148→        const entry = data.find((w: { animeId: string }) => w.animeId === anime.id);
+   149→        setWatchlistStatus(entry?.status || null);
+   150→      })
+   151→      .catch(() => {});
+   152→    return () => { cancelled = true; };
+   153→  }, [isAuthenticated, user, anime]);
+   154→
+   155→  // Fetch anime data
+   156→  useEffect(() => {
+   157→    if (!route.id) return;
+   158→    setLoading(true);
+   159→    Promise.all([
+   160→      fetch(`/api/anime/${route.id}`).then(r => r.json()),
+   161→      fetch(`/api/anime/${route.id}/episodes`).then(r => r.json()),
+   162→    ]).then(([animeData, epData]) => {
+   163→      setAnime(animeData);
+   164→      setEpisodes(epData || []);
+   165→      const epNum = parseInt(route.episodeNumber || '1');
+   166→      const ep = (epData || []).find((e: Episode) => e.episodeNumber === epNum) || (epData || [])[0];
+   167→      if (ep) {
+   168→        setCurrentEp(ep);
+   169→        setServers(ep.videoServers || []);
+   170→        setActiveServer((ep.videoServers || []).find(s => s.isPrimary) || (ep.videoServers || [])[0] || null);
+   171→      }
+   172→      setLoading(false);
+   173→    }).catch(() => setLoading(false));
+   174→  }, [route.id, route.episodeNumber]);
+   175→
+   176→  // Load video source
+   177→  useEffect(() => {
+   178→    if (!activeServer || !videoRef.current) return;
+   179→    setServerFailed(false);
+   180→
+   181→    const video = videoRef.current;
+   182→    if (hlsRef.current) { hlsRef.current.destroy(); hlsRef.current = null; }
+   183→
+   184→    if (activeServer.type === 'embed') {
+   185→      return;
+   186→    }
+   187→
+   188→    if (activeServer.type === 'hls' && Hls.isSupported()) {
+   189→      const hls = new Hls({
+   190→        enableWorker: true,
+   191→        lowLatencyMode: true,
+   192→        maxBufferLength: 30,
+   193→        maxMaxBufferLength: 60,
+   194→      });
+   195→      hls.loadSource(activeServer.url);
+   196→      hls.attachMedia(video);
+   197→      hls.on(Hls.Events.MANIFEST_PARSED, () => {
+   198→        video.play().catch(() => {});
+   199→      });
+   200→      hls.on(Hls.Events.ERROR, (_event, data) => {
+   201→        if (data.fatal) {
+   202→          setServerFailed(true);
+   203→          const idx = servers.findIndex(s => s.id === activeServer.id);
+   204→          if (idx < servers.length - 1) {
+   205→            setActiveServer(servers[idx + 1]);
+   206→          }
+   207→        }
+   208→      });
+   209→      hlsRef.current = hls;
+   210→    } else if (activeServer.type === 'mp4' || video.canPlayType('application/vnd.apple.mpegurl')) {
+   211→      video.src = activeServer.url;
+   212→      video.play().catch(() => {});
+   213→    }
+   214→  }, [activeServer, servers]);
+   215→
+   216→  // Resume playback
+   217→  useEffect(() => {
+   218→    if (!currentEp || !isAuthenticated || !user) return;
+   219→    fetch('/api/history', { headers: { 'X-User-Id': user.id } })
+   220→      .then(r => r.json())
+   221→      .then(data => {
+   222→        const entry = data.find((h: { episodeId: string }) => h.episodeId === currentEp.id);
+   223→        if (entry && entry.progress > 0 && videoRef.current) {
+   224→          videoRef.current.currentTime = entry.progress;
+   225→        }
+   226→      }).catch(() => {});
+   227→  }, [currentEp, isAuthenticated, user]);
+   228→
+   229→  // Save progress periodically
+   230→  const saveProgress = useCallback(() => {
+   231→    if (!videoRef.current || !currentEp || !isAuthenticated || !user) return;
+   232→    const progress = videoRef.current.currentTime;
+   233→    const dur = videoRef.current.duration || 0;
+   234→    const completed = dur > 0 && progress >= dur - 5;
+   235→
+   236→    if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
+   237→    saveTimerRef.current = setTimeout(() => {
+   238→      fetch('/api/history', {
+   239→        method: 'POST',
+   240→        headers: { 'Content-Type': 'application/json', 'X-User-Id': user.id },
+   241→        body: JSON.stringify({ episodeId: currentEp.id, progress, completed }),
+   242→      }).catch(() => {});
+   243→    }, 2000);
+   244→  }, [currentEp, isAuthenticated, user]);
+   245→
+   246→  // Navigation functions
+   247→  const playNext = useCallback(() => {
+   248→    if (!currentEp || !episodes.length) return;
+   249→    const idx = episodes.findIndex(e => e.id === currentEp.id);
+   250→    if (idx < episodes.length - 1) {
+   251→      const next = episodes[idx + 1];
+   252→      navigate({ page: 'watch', id: route.id, episodeNumber: String(next.episodeNumber) });
+   253→    }
+   254→  }, [currentEp, episodes, route.id, navigate]);
+   255→
+   256→  const playPrev = useCallback(() => {
+   257→    if (!currentEp || !episodes.length) return;
+   258→    const idx = episodes.findIndex(e => e.id === currentEp.id);
+   259→    if (idx > 0) {
+   260→      const prev = episodes[idx - 1];
+   261→      navigate({ page: 'watch', id: route.id, episodeNumber: String(prev.episodeNumber) });
+   262→    }
+   263→  }, [currentEp, episodes, route.id, navigate]);
+   264→
+   265→  // Auto-next episode with countdown
+   266→  const handleVideoEnded = useCallback(() => {
+   267→    if (player.autoNext) {
+   268→      if (!currentEp || !episodes.length) return;
+   269→      const idx = episodes.findIndex(e => e.id === currentEp.id);
+   270→      if (idx < episodes.length - 1) {
+   271→        setAutoNextCountdown(3);
+   272→        if (autoNextTimerRef.current) clearInterval(autoNextTimerRef.current);
+   273→        autoNextTimerRef.current = setInterval(() => {
+   274→          setAutoNextCountdown(prev => {
+   275→            if (prev === null || prev <= 1) {
+   276→              if (autoNextTimerRef.current) clearInterval(autoNextTimerRef.current);
+   277→              playNext();
+   278→              return null;
+   279→            }
+   280→            return prev - 1;
+   281→          });
+   282→        }, 1000);
+   283→      }
+   284→    } else {
+   285→      playNext();
+   286→    }
+   287→  }, [player.autoNext, currentEp, episodes, playNext]);
+   288→
+   289→  // Cleanup auto-next timer
+   290→  useEffect(() => {
+   291→    return () => {
+   292→      if (autoNextTimerRef.current) clearInterval(autoNextTimerRef.current);
+   293→    };
+   294→  }, []);
+   295→
+   296→  const toggleFullscreen = useCallback(() => {
+   297→    if (!containerRef.current) return;
+   298→    if (!document.fullscreenElement) {
+   299→      containerRef.current.requestFullscreen();
+   300→      setIsFullscreen(true);
+   301→    } else {
+   302→      document.exitFullscreen();
+   303→      setIsFullscreen(false);
+   304→    }
+   305→  }, []);
+   306→
+   307→  // Time update
+   308→  const handleTimeUpdate = () => {
+   309→    if (!videoRef.current) return;
+   310→    const t = videoRef.current.currentTime;
+   311→    const d = videoRef.current.duration || 0;
+   312→    setCurrentTime(t);
+   313→    setDuration(d);
+   314→    saveProgress();
+   315→  };
+   316→
+   317→  // Keyboard shortcuts
+   318→  useEffect(() => {
+   319→    const handler = (e: KeyboardEvent) => {
+   320→      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
+   321→      const v = videoRef.current;
+   322→      if (!v) return;
+   323→
+   324→      switch (e.key) {
+   325→        case ' ':
+   326→        case 'k':
+   327→          e.preventDefault();
+   328→          v.paused ? v.play().catch(() => {}) : v.pause();
+   329→          break;
+   330→        case 'ArrowLeft':
+   331→          e.preventDefault();
+   332→          v.currentTime = Math.max(0, v.currentTime - 10);
+   333→          break;
+   334→        case 'ArrowRight':
+   335→          e.preventDefault();
+   336→          v.currentTime = Math.min(v.duration || 0, v.currentTime + 10);
+   337→          break;
+   338→        case 'ArrowUp':
+   339→          e.preventDefault();
+   340→          setVolume(vol => { const nv = Math.min(1, vol + 0.1); v.volume = nv; return nv; });
+   341→          break;
+   342→        case 'ArrowDown':
+   343→          e.preventDefault();
+   344→          setVolume(vol => { const nv = Math.max(0, vol - 0.1); v.volume = nv; return nv; });
+   345→          break;
+   346→        case 'f':
+   347→          e.preventDefault();
+   348→          toggleFullscreen();
+   349→          break;
+   350→        case 'm':
+   351→          e.preventDefault();
+   352→          setIsMuted(m => { v.muted = !m; return !m; });
+   353→          break;
+   354→        case 'n':
+   355→          e.preventDefault();
+   356→          playNext();
+   357→          break;
+   358→        case 'p':
+   359→          e.preventDefault();
+   360→          playPrev();
+   361→          break;
+   362→      }
+   363→    };
+   364→    window.addEventListener('keydown', handler);
+   365→    return () => window.removeEventListener('keydown', handler);
+   366→  }, [playNext, playPrev, toggleFullscreen, isMuted]);
+   367→
+   368→  // Auto-hide controls
+   369→  useEffect(() => {
+   370→    let timer: NodeJS.Timeout;
+   371→    const show = () => { setShowControls(true); clearTimeout(timer); timer = setTimeout(() => { if (!videoRef.current?.paused) setShowControls(false); }, 3000); };
+   372→    document.addEventListener('mousemove', show);
+   373→    document.addEventListener('touchstart', show);
+   374→    return () => { clearTimeout(timer); document.removeEventListener('mousemove', show); document.removeEventListener('touchstart', show); };
+   375→  }, []);
+   376→
+   377→  useEffect(() => {
+   378→    const handler = () => setIsFullscreen(!!document.fullscreenElement);
+   379→    document.addEventListener('fullscreenchange', handler);
+   380→    return () => document.removeEventListener('fullscreenchange', handler);
+   381→  }, []);
+   382→
+   383→  const togglePiP = async () => {
+   384→    if (!videoRef.current) return;
+   385→    try {
+   386→      if (document.pictureInPictureElement) {
+   387→        await document.exitPictureInPicture();
+   388→        setIsPiP(false);
+   389→      } else {
+   390→        await videoRef.current.requestPictureInPicture();
+   391→        setIsPiP(true);
+   392→      }
+   393→    } catch { /* PiP not supported */ }
+   394→  };
+   395→
+   396→  const handleProgressClick = (e: React.MouseEvent<HTMLDivElement>) => {
+   397→    if (!progressRef.current || !videoRef.current) return;
+   398→    const rect = progressRef.current.getBoundingClientRect();
+   399→    const x = (e.clientX - rect.left) / rect.width;
+   400→    videoRef.current.currentTime = x * (videoRef.current.duration || 0);
+   401→  };
+   402→
+   403→  const handleProgressHover = (e: React.MouseEvent<HTMLDivElement>) => {
+   404→    if (!progressRef.current) return;
+   405→    const rect = progressRef.current.getBoundingClientRect();
+   406→    const x = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+   407→    setHoverTime(x * (duration || 0));
+   408→    setHoverX(e.clientX - rect.left);
+   409→  };
+   410→
+   411→  const formatTime = (s: number) => {
+   412→    const m = Math.floor(s / 60);
+   413→    const sec = Math.floor(s % 60);
+   414→    return `${m}:${sec.toString().padStart(2, '0')}`;
+   415→  };
+   416→
+   417→  const handleWatchlist = async (status: string) => {
+   418→    if (!isAuthenticated || !user || !anime) { navigate({ page: 'login' }); return; }
+   419→    try {
+   420→      if (watchlistStatus === status) {
+   421→        await fetch('/api/watchlist', {
+   422→          method: 'DELETE',
+   423→          headers: { 'Content-Type': 'application/json', 'X-User-Id': user.id },
+   424→          body: JSON.stringify({ animeId: anime.id, status }),
+   425→        });
+   426→        setWatchlistStatus(null);
+   427→        toast.success('Removed from watchlist');
+   428→      } else {
+   429→        await fetch('/api/watchlist', {
+   430→          method: 'POST',
+   431→          headers: { 'Content-Type': 'application/json', 'X-User-Id': user.id },
+   432→          body: JSON.stringify({ animeId: anime.id, status: 'watching' }),
+   433→        });
+   434→        setWatchlistStatus('watching');
+   435→        toast.success('Added to watchlist');
+   436→      }
+   437→    } catch {
+   438→      toast.error('Failed to update watchlist');
+   439→    }
+   440→  };
+   441→
+   442→  const handleShare = async () => {
+   443→    try {
+   444→      await navigator.clipboard.writeText(window.location.href);
+   445→      toast.success('Link copied to clipboard!');
+   446→    } catch {
+   447→      toast.error('Failed to copy link');
+   448→    }
+   449→  };
+   450→
+   451→  const progress = duration > 0 ? (currentTime / duration) * 100 : 0;
+   452→  const currentEpIndex = currentEp ? episodes.findIndex(e => e.id === currentEp.id) : -1;
+   453→  const isFirstEpisode = currentEpIndex <= 0;
+   454→  const isLastEpisode = currentEpIndex >= episodes.length - 1;
+   455→  const theaterSidebarVisible = isTheater ? theaterEpisodesVisible : showEpisodes;
+   456→  const genreList = anime?.genres ? anime.genres.split(',').map(g => g.trim()).filter(Boolean) : [];
+   457→
+   458→  // ========== Loading State ==========
+   459→  if (loading) {
+   460→    return (
+   461→      <div className={`min-h-screen pt-16 bg-black flex items-center justify-center ${isTheater ? 'theater-mode' : ''}`}>
+   462→        <div className="text-center space-y-4">
+   463→          <div className="w-16 h-16 rounded-full border-2 border-primary border-t-transparent animate-spin mx-auto" />
+   464→          <Skeleton className="h-4 w-32 mx-auto" />
+   465→        </div>
+   466→      </div>
+   467→    );
+   468→  }
+   469→
+   470→  // ========== Not Found ==========
+   471→  if (!anime || !currentEp) {
+   472→    return (
+   473→      <div className="min-h-screen pt-16 bg-black flex items-center justify-center">
+   474→        <div className="text-center space-y-4">
+   475→          <div className="w-20 h-20 rounded-full bg-surface-3 flex items-center justify-center mx-auto">
+   476→            <Film className="w-8 h-8 text-muted-foreground" />
+   477→          </div>
+   478→          <p className="text-lg text-foreground">Episode not found</p>
+   479→          <Button variant="outline" onClick={() => navigate({ page: 'anime', id: route.id })} className="gap-2">
+   480→            <ArrowLeft className="w-4 h-4" /> Back to Anime
+   481→          </Button>
+   482→        </div>
+   483→      </div>
+   484→    );
+   485→  }
+   486→
+   487→  // ========== Embed Player ==========
+   488→  if (activeServer?.type === 'embed') {
+   489→    return (
+   490→      <div className={`min-h-screen pt-16 ${isTheater ? 'theater-mode' : ''}`}>
+   491→        <div className="max-w-7xl mx-auto px-4 py-4">
+   492→          <div className="flex items-center gap-3 mb-3">
+   493→            <Button variant="ghost" size="sm" className="text-white hover:bg-white/10 gap-2" onClick={goBack}>
+   494→              <ArrowLeft className="w-4 h-4" /> Back
+   495→            </Button>
+   496→            <h1 className="text-white font-medium truncate">{anime.title} - Ep {currentEp.episodeNumber}</h1>
+   497→          </div>
+   498→          <div className="flex items-center gap-2 mb-3 flex-wrap">
+   499→            {servers.map(s => (
+   500→              <Button
+   501→                key={s.id}
+   502→                size="sm"
+   503→                variant={s.id === activeServer.id ? 'default' : 'outline'}
+   504→                onClick={() => setActiveServer(s)}
+   505→                className="text-xs"
+   506→              >
+   507→                <Server className="w-3 h-3 mr-1" />{s.label}
+   508→              </Button>
+   509→            ))}
+   510→          </div>
+   511→          <div className="aspect-video bg-black rounded-lg overflow-hidden border border-border">
+   512→            <iframe src={activeServer.url} className="w-full h-full" allowFullScreen allow="autoplay; encrypted-media" />
+   513→          </div>
+   514→        </div>
+   515→      </div>
+   516→    );
+   517→  }
+   518→
+   519→  // ========== Main Watch Page ==========
+   520→  return (
+   521→    <div className={`min-h-screen pt-16 ${isTheater ? 'theater-mode' : ''}`}>
+   522→      <div className="max-w-[1600px] mx-auto">
+   523→        {/* ===== TOP BAR ===== */}
+   524→        <div className="flex items-center justify-between px-4 py-2.5 border-b border-border/40">
+   525→          <div className="flex items-center gap-3 min-w-0">
+   526→            <Button variant="ghost" size="sm" className="text-muted-foreground hover:text-foreground gap-1.5 shrink-0 h-8" onClick={goBack}>
+   527→              <ChevronLeft className="w-4 h-4" />
+   528→              <span className="hidden sm:inline text-xs">Back</span>
+   529→            </Button>
+   530→            <Separator orientation="vertical" className="h-4 hidden sm:block" />
+   531→            <div className="min-w-0">
+   532→              <p className="text-sm font-semibold truncate leading-tight">{anime.title}</p>
+   533→              <p className="text-[11px] text-muted-foreground truncate leading-tight mt-0.5">
+   534→                Episode {currentEp.episodeNumber}{currentEp.title ? ` · ${currentEp.title}` : ''}
+   535→              </p>
+   536→            </div>
+   537→          </div>
+   538→          <div className="flex items-center gap-1 shrink-0">
+   539→            {isTheater && !theaterEpisodesVisible && (
+   540→              <Button variant="ghost" size="sm" className="text-muted-foreground hover:text-foreground h-8 w-8 p-0" onClick={() => setTheaterEpisodesVisible(true)} title="Show Episodes">
+   541→                <PanelRightOpen className="w-4 h-4" />
+   542→              </Button>
+   543→            )}
+   544→            <Button variant="ghost" size="sm" className={`h-8 w-8 p-0 ${isTheater ? 'text-primary' : 'text-muted-foreground hover:text-foreground'}`} onClick={() => setIsTheater(!isTheater)} title="Theater Mode">
+   545→              <Monitor className="w-4 h-4" />
+   546→            </Button>
+   547→          </div>
+   548→        </div>
+   549→
+   550→        <div className="flex">
+   551→          {/* ===== MAIN CONTENT COLUMN ===== */}
+   552→          <div className="flex-1 min-w-0">
+   553→            {/* ===== VIDEO PLAYER ===== */}
+   554→            <div
+   555→              ref={containerRef}
+   556→              className={`relative bg-black aspect-video group cursor-pointer ${isTheater ? 'theater-vignette' : ''}`}
+   557→              onClick={(e) => {
+   558→                if ((e.target as HTMLElement).closest('button') || (e.target as HTMLElement).closest('[data-controls]')) return;
+   559→                videoRef.current?.paused ? videoRef.current?.play().catch(() => {}) : videoRef.current?.pause();
+   560→              }}
+   561→              onMouseMove={() => setShowControls(true)}
+   562→            >
+   563→              <video
+   564→                ref={videoRef}
+   565→                className="w-full h-full object-contain"
+   566→                onTimeUpdate={handleTimeUpdate}
+   567→                onPlay={() => { setShowControls(true); setIsPlaying(true); }}
+   568→                onPause={() => { setShowControls(true); setIsPlaying(false); }}
+   569→                onEnded={handleVideoEnded}
+   570→                onVolumeChange={() => {}}
+   571→                playsInline
+   572→              />
+   573→
+   574→              {/* Server failed overlay */}
+   575→              {serverFailed && (
+   576→                <div className="absolute inset-0 z-20 flex flex-col items-center justify-center bg-black/80">
+   577→                  <Server className="w-10 h-10 text-destructive mb-3" />
+   578→                  <p className="text-white font-medium mb-1">Server Failed</p>
+   579→                  <p className="text-sm text-white/60 mb-3">Switching to next available server...</p>
+   580→                </div>
+   581→              )}
+   582→
+   583→              {/* Countdown overlay for auto-next */}
+   584→              <AnimatePresence>
+   585→                {autoNextCountdown !== null && (
+   586→                  <motion.div
+   587→                    initial={{ opacity: 0, scale: 0.8 }}
+   588→                    animate={{ opacity: 1, scale: 1 }}
+   589→                    exit={{ opacity: 0, scale: 0.8 }}
+   590→                    className="absolute inset-0 z-30 flex flex-col items-center justify-center bg-black/70 backdrop-blur-md"
+   591→                    data-controls
+   592→                  >
+   593→                    <p className="text-white/70 text-sm mb-1 tracking-wide uppercase font-medium">Next Episode In</p>
+   594→                    <p className="text-7xl font-black bg-gradient-to-r from-primary to-pink-500 bg-clip-text text-transparent mb-4">{autoNextCountdown}</p>
+   595→                    <Button variant="ghost" size="sm" className="text-white/50 hover:text-white hover:bg-white/10" onClick={(e) => { e.stopPropagation(); if (autoNextTimerRef.current) clearInterval(autoNextTimerRef.current); setAutoNextCountdown(null); }}>
+   596→                      <X className="w-4 h-4 mr-1" /> Cancel
+   597→                    </Button>
+   598→                  </motion.div>
+   599→                )}
+   600→              </AnimatePresence>
+   601→
+   602→              {/* Controls Overlay */}
+   603→              <AnimatePresence>
+   604→                {showControls && (
+   605→                  <motion.div
+   606→                    initial={{ opacity: 0 }}
+   607→                    animate={{ opacity: 1 }}
+   608→                    exit={{ opacity: 0 }}
+   609→                    transition={{ duration: 0.2 }}
+   610→                    className="absolute inset-0 bg-gradient-to-t from-black/90 via-transparent to-black/40 flex flex-col justify-between player-controls-bar"
+   611→                    data-controls
+   612→                    onMouseLeave={() => { if (videoRef.current && !videoRef.current.paused) setShowControls(false); }}
+   613→                  >
+   614→                    {/* Top bar */}
+   615→                    <div className="p-3 sm:p-4 flex items-center justify-between">
+   616→                      <span className="text-white text-xs sm:text-sm font-medium truncate pr-4">
+   617→                        {anime.title} · Ep {currentEp.episodeNumber}
+   618→                      </span>
+   619→                      {isTheater && (
+   620→                        <button onClick={(e) => { e.stopPropagation(); setIsTheater(false); }} className="flex items-center gap-1.5 text-xs text-white/70 hover:text-white bg-white/10 px-3 py-1.5 rounded-md transition-colors">
+   621→                          <X className="w-3.5 h-3.5" /> Exit Theater
+   622→                        </button>
+   623→                      )}
+   624→                    </div>
+   625→
+   626→                    {/* Center controls */}
+   627→                    <div className="flex items-center justify-center gap-6 sm:gap-10">
+   628→                      <button onClick={(e) => { e.stopPropagation(); playPrev(); }} className="text-white/70 hover:text-white transition-colors" disabled={isFirstEpisode}>
+   629→                        <SkipBack className="w-7 h-7 sm:w-8 sm:h-8" />
+   630→                      </button>
+   631→                      <button
+   632→                        onClick={(e) => { e.stopPropagation(); videoRef.current?.paused ? videoRef.current?.play().catch(() => {}) : videoRef.current?.pause(); }}
+   633→                        className="w-14 h-14 sm:w-16 sm:h-16 rounded-full bg-white/15 backdrop-blur-sm flex items-center justify-center hover:bg-white/25 transition-all hover:scale-105 border border-white/10"
+   634→                      >
+   635→                        {isPlaying ? <Pause className="w-7 h-7 sm:w-8 sm:h-8 text-white" /> : <Play className="w-7 h-7 sm:w-8 sm:h-8 text-white fill-white ml-0.5" />}
+   636→                      </button>
+   637→                      <button onClick={(e) => { e.stopPropagation(); playNext(); }} className="text-white/70 hover:text-white transition-colors" disabled={isLastEpisode}>
+   638→                        <SkipForward className="w-7 h-7 sm:w-8 sm:h-8" />
+   639→                      </button>
+   640→                    </div>
+   641→
+   642→                    {/* Bottom controls */}
+   643→                    <div className="p-3 sm:p-4 space-y-2.5 controls-bar-styling" data-controls>
+   644→                      {/* Progress bar */}
+   645→                      <div
+   646→                        ref={progressRef}
+   647→                        className="relative h-1 bg-white/20 rounded-full cursor-pointer group/progress hover:h-2.5 transition-all"
+   648→                        onClick={(e) => { e.stopPropagation(); handleProgressClick(e); }}
+   649→                        onMouseMove={(e) => { e.stopPropagation(); handleProgressHover(e); }}
+   650→                        onMouseLeave={() => setHoverTime(null)}
+   651→                      >
+   652→                        <div className="h-full bg-gradient-to-r from-primary to-pink-500 rounded-full relative" style={{ width: `${progress}%` }}>
+   653→                          <div className="progress-thumb absolute right-0 top-1/2 -translate-y-1/2 w-3.5 h-3.5 bg-white rounded-full shadow-lg opacity-0 group-hover/progress:opacity-100 transition-opacity" />
+   654→                        </div>
+   655→                        {hoverTime !== null && (
+   656→                          <div className="absolute -top-8 bg-black/90 text-white text-xs px-2 py-1 rounded-md border border-white/10" style={{ left: hoverX, transform: 'translateX(-50%)' }}>
+   657→                            {formatTime(hoverTime)}
+   658→                          </div>
+   659→                        )}
+   660→                      </div>
+   661→
+   662→                      {/* Bottom bar */}
+   663→                      <div className="flex items-center justify-between text-white text-sm">
+   664→                        <div className="flex items-center gap-2 sm:gap-3">
+   665→                          <button onClick={(e) => { e.stopPropagation(); videoRef.current?.paused ? videoRef.current?.play().catch(() => {}) : videoRef.current?.pause(); }}>
+   666→                            {isPlaying ? <Pause className="w-5 h-5" /> : <Play className="w-5 h-5" />}
+   667→                          </button>
+   668→                          <button onClick={(e) => { e.stopPropagation(); playPrev(); }} className="hidden sm:block" disabled={isFirstEpisode}><SkipBack className="w-4 h-4 text-white/70" /></button>
+   669→                          <button onClick={(e) => { e.stopPropagation(); playNext(); }} className="hidden sm:block" disabled={isLastEpisode}><SkipForward className="w-4 h-4 text-white/70" /></button>
+   670→
+   671→                          <div className="flex items-center gap-1.5 ml-1">
+   672→                            <button onClick={(e) => { e.stopPropagation(); setIsMuted(!isMuted); if (videoRef.current) videoRef.current.muted = !isMuted; }}>
+   673→                              {isMuted || volume === 0 ? <VolumeX className="w-5 h-5" /> : <Volume2 className="w-5 h-5" />}
+   674→                            </button>
+   675→                            <div className="hidden sm:block">
+   676→                              <Slider
+   677→                                value={[isMuted ? 0 : volume * 100]}
+   678→                                max={100}
+   679→                                step={1}
+   680→                                className="w-20 volume-slider"
+   681→                                onValueChange={(v) => {
+   682→                                  const vol = v[0] / 100;
+   683→                                  setVolume(vol);
+   684→                                  if (videoRef.current) { videoRef.current.volume = vol; videoRef.current.muted = false; }
+   685→                                  setIsMuted(false);
+   686→                                }}
+   687→                              />
+   688→                            </div>
+   689→                          </div>
+   690→
+   691→                          <span className="text-[11px] text-white/60 ml-1 tabular-nums hidden sm:inline">
+   692→                            {formatTime(currentTime)} / {formatTime(duration)}
+   693→                          </span>
+   694→                        </div>
+   695→
+   696→                        <div className="flex items-center gap-1 sm:gap-2">
+   697→                          <button onClick={(e) => { e.stopPropagation(); player.setAutoNext(!player.autoNext); }} className={`flex items-center gap-1 transition-colors p-1.5 rounded-md ${player.autoNext ? 'text-primary bg-primary/10' : 'text-white/50 hover:text-white'}`} title={player.autoNext ? 'Auto Next: ON' : 'Auto Next: OFF'}>
+   698→                            <Repeat className={`w-3.5 h-3.5 ${player.autoNext ? 'fill-primary' : ''}`} />
+   699→                            <span className="text-[11px] hidden md:inline">Auto</span>
+   700→                          </button>
+   701→
+   702→                          <div className="relative">
+   703→                            <button onClick={(e) => { e.stopPropagation(); setShowSettings(!showSettings); }} className="flex items-center gap-1 p-1.5 rounded-md text-white/60 hover:text-white hover:bg-white/10 transition-colors">
+   704→                              <Gauge className="w-3.5 h-3.5" />
+   705→                              <span className="text-[11px] hidden sm:inline">{playbackSpeed}x</span>
+   706→                            </button>
+   707→                            {showSettings && (
+   708→                              <motion.div initial={{ opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }} className="absolute bottom-full right-0 mb-2 bg-[#1a1a2e] border border-border rounded-lg p-2 min-w-[140px] shadow-xl" onClick={(e) => e.stopPropagation()}>
+   709→                                <p className="text-[10px] text-muted-foreground mb-1.5 px-2 uppercase tracking-wider font-semibold">Playback Speed</p>
+   710→                                {[0.5, 0.75, 1, 1.25, 1.5, 2].map(s => (
+   711→                                  <button key={s} onClick={() => { setPlaybackSpeed(s); if (videoRef.current) videoRef.current.playbackRate = s; setShowSettings(false); }} className={`w-full text-left px-2 py-1.5 text-xs rounded-md hover:bg-surface-3 transition-colors ${playbackSpeed === s ? 'text-primary bg-primary/10 font-medium' : 'text-muted-foreground'}`}>
+   712→                                    {s}x {playbackSpeed === s && '✓'}
+   713→                                  </button>
+   714→                                ))}
+   715→                              </motion.div>
+   716→                            )}
+   717→                          </div>
+   718→
+   719→                          <button onClick={(e) => { e.stopPropagation(); togglePiP(); }} className="p-1.5 rounded-md text-white/60 hover:text-white hover:bg-white/10 transition-colors" title="Picture in Picture">
+   720→                            <PictureInPicture2 className="w-3.5 h-3.5" />
+   721→                          </button>
+   722→                          <button onClick={(e) => { e.stopPropagation(); toggleFullscreen(); }} className="p-1.5 rounded-md text-white/60 hover:text-white hover:bg-white/10 transition-colors">
+   723→                            {isFullscreen ? <Minimize className="w-3.5 h-3.5" /> : <Maximize className="w-3.5 h-3.5" />}
+   724→                          </button>
+   725→                        </div>
+   726→                      </div>
+   727→                    </div>
+   728→                  </motion.div>
+   729→                )}
+   730→              </AnimatePresence>
+   731→            </div>
+   732→
+   733→            {/* ===== EPISODE INFO BAR (below player) ===== */}
+   734→            <div className="px-4 py-4 border-b border-border/30 bg-[var(--card)]">
+   735→              {/* Episode Title + Meta */}
+   736→              <div className="flex items-start justify-between gap-4">
+   737→                <div className="min-w-0 flex-1">
+   738→                  <div className="flex items-center gap-2 mb-1.5 flex-wrap">
+   739→                    <Badge variant="secondary" className="text-[10px] font-bold bg-primary/15 text-primary border-primary/20 hover:bg-primary/20">EP {currentEp.episodeNumber}</Badge>
+   740→                    {currentEp.airedDate && (
+   741→                      <span className="text-[11px] text-muted-foreground flex items-center gap-1">
+   742→                        <Calendar className="w-3 h-3" />{new Date(currentEp.airedDate).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })}
+   743→                      </span>
+   744→                    )}
+   745→                    <span className="text-[11px] text-muted-foreground flex items-center gap-1">
+   746→                      <Clock className="w-3 h-3" />{Math.floor(currentEp.duration / 60)} min
+   747→                    </span>
+   748→                    <span className="text-[11px] text-muted-foreground flex items-center gap-1">
+   749→                      <Eye className="w-3 h-3" />{(anime.views || 0).toLocaleString()} views
+   750→                    </span>
+   751→                  </div>
+   752→                  <h2 className="text-lg sm:text-xl font-bold leading-tight">{currentEp.title || `Episode ${currentEp.episodeNumber}`}</h2>
+   753→                </div>
+   754→
+   755→                {/* Action buttons */}
+   756→                <div className="flex items-center gap-1.5 shrink-0 mt-1">
+   757→                  {/* Mobile episodes toggle */}
+   758→                  <Sheet open={mobileEpisodesOpen} onOpenChange={setMobileEpisodesOpen}>
+   759→                    <SheetTrigger asChild>
+   760→                      <Button variant="outline" size="sm" className="lg:hidden gap-1.5 h-8 text-xs border-border/60">
+   761→                        <List className="w-3.5 h-3.5" />
+   762→                        <span className="hidden sm:inline">Episodes</span>
+   763→                      </Button>
+   764→                    </SheetTrigger>
+   765→                    <SheetContent side="bottom" className="h-[70vh] rounded-t-2xl bg-[#0d0d18] border-border p-0">
+   766→                      <MobileEpisodeList
+   767→                        episodes={episodes}
+   768→                        filteredEpisodes={filteredEpisodes}
+   769→                        currentEp={currentEp}
+   770→                        animeId={route.id}
+   771→                        watchProgress={watchProgress}
+   772→                        epSearchQuery={epSearchQuery}
+   773→                        setEpSearchQuery={setEpSearchQuery}
+   774→                        ranges={ranges}
+   775→                        activeRangeIdx={activeRangeIdx}
+   776→                        setActiveRangeIdx={setActiveRangeIdx}
+   777→                        navigate={navigate}
+   778→                        onClose={() => setMobileEpisodesOpen(false)}
+   779→                      />
+   780→                    </SheetContent>
+   781→                  </Sheet>
+   782→
+   783→                  <Button variant="outline" size="sm" className="gap-1.5 h-8 text-xs border-border/60" onClick={() => handleWatchlist('watching')}>
+   784→                    {watchlistStatus ? <BookmarkCheck className="w-3.5 h-3.5 text-primary" /> : <BookmarkPlus className="w-3.5 h-3.5" />}
+   785→                    <span className="hidden sm:inline">{watchlistStatus ? 'In List' : 'Watchlist'}</span>
+   786→                  </Button>
+   787→                  <Button variant="outline" size="sm" className="gap-1.5 h-8 text-xs border-border/60" onClick={handleShare}>
+   788→                    <Share2 className="w-3.5 h-3.5" />
+   789→                    <span className="hidden sm:inline">Share</span>
+   790→                  </Button>
+   791→                  <Button variant="outline" size="sm" className="gap-1.5 h-8 text-xs border-border/60 text-muted-foreground hover:text-destructive" onClick={() => setShowReport(true)}>
+   792→                    <Flag className="w-3.5 h-3.5" />
+   793→                  </Button>
+   794→                </div>
+   795→              </div>
+   796→
+   797→              {/* Server Selector */}
+   798→              {servers.length > 1 && (
+   799→                <div className="flex items-center gap-2 mt-3 flex-wrap">
+   800→                  <span className="text-[11px] text-muted-foreground font-medium uppercase tracking-wider flex items-center gap-1">
+   801→                    <Server className="w-3 h-3" />Server
+   802→                  </span>
+   803→                  <div className="flex items-center gap-1.5 flex-wrap">
+   804→                    {servers.map((s, i) => (
+   805→                      <button
+   806→                        key={s.id}
+   807→                        onClick={() => setActiveServer(s)}
+   808→                        className={`px-3 py-1 rounded-md text-xs font-medium transition-all ${
+   809→                          s.id === activeServer?.id
+   810→                            ? 'bg-primary text-primary-foreground shadow-[0_0_12px_rgba(139,92,246,0.3)]'
+   811→                            : 'bg-surface-3 text-muted-foreground hover:bg-surface-2 hover:text-foreground border border-border/40'
+   812→                        }`}
+   813→                      >
+   814→                        {s.label}
+   815→                      </button>
+   816→                    ))}
+   817→                  </div>
+   818→                  {activeServer?.quality && (
+   819→                    <Badge variant="outline" className="text-[10px] border-border/40 text-muted-foreground ml-auto">
+   820→                      {activeServer.quality}
+   821→                    </Badge>
+   822→                  )}
+   823→                </div>
+   824→              )}
+   825→            </div>
+   826→
+   827→            {/* ===== EPISODE NAVIGATION (Prev / Next Cards) ===== */}
+   828→            {!isTheater && (
+   829→              <div className="px-4 py-4 border-b border-border/30">
+   830→                <div className="grid grid-cols-2 gap-3">
+   831→                  {prevEp ? (
+   832→                    <button onClick={playPrev} className="group flex items-center gap-3 p-3 rounded-lg bg-surface-2 hover:bg-surface-3 border border-border/30 hover:border-primary/30 transition-all text-left">
+   833→                      <div className="w-20 h-12 rounded bg-surface-3 overflow-hidden shrink-0 relative">
+   834→                        {prevEp.thumbnailUrl && <img src={prevEp.thumbnailUrl} alt="" className="w-full h-full object-cover" />}
+   835→                        <div className="absolute inset-0 bg-black/40 flex items-center justify-center">
+   836→                          <ChevronLeft className="w-5 h-5 text-white" />
+   837→                        </div>
+   838→                      </div>
+   839→                      <div className="min-w-0">
+   840→                        <p className="text-[10px] text-muted-foreground uppercase tracking-wider font-medium">Previous</p>
+   841→                        <p className="text-xs font-semibold truncate mt-0.5 group-hover:text-primary transition-colors">Ep {prevEp.episodeNumber}</p>
+   842→                        {prevEp.title && <p className="text-[10px] text-muted-foreground truncate mt-0.5">{prevEp.title}</p>}
+   843→                      </div>
+   844→                    </button>
+   845→                  ) : (
+   846→                    <div className="flex items-center justify-center p-3 rounded-lg bg-surface-2/50 border border-border/20">
+   847→                      <p className="text-xs text-muted-foreground/50">No previous episode</p>
+   848→                    </div>
+   849→                  )}
+   850→
+   851→                  {nextEp ? (
+   852→                    <button onClick={playNext} className="group flex items-center gap-3 p-3 rounded-lg bg-surface-2 hover:bg-surface-3 border border-border/30 hover:border-primary/30 transition-all text-right">
+   853→                      <div className="min-w-0 flex-1">
+   854→                        <p className="text-[10px] text-muted-foreground uppercase tracking-wider font-medium">Next</p>
+   855→                        <p className="text-xs font-semibold truncate mt-0.5 group-hover:text-primary transition-colors">Ep {nextEp.episodeNumber}</p>
+   856→                        {nextEp.title && <p className="text-[10px] text-muted-foreground truncate mt-0.5">{nextEp.title}</p>}
+   857→                      </div>
+   858→                      <div className="w-20 h-12 rounded bg-surface-3 overflow-hidden shrink-0 relative">
+   859→                        {nextEp.thumbnailUrl && <img src={nextEp.thumbnailUrl} alt="" className="w-full h-full object-cover" />}
+   860→                        <div className="absolute inset-0 bg-black/40 flex items-center justify-center">
+   861→                          <ChevronRight className="w-5 h-5 text-white" />
+   862→                        </div>
+   863→                      </div>
+   864→                    </button>
+   865→                  ) : (
+   866→                    <div className="flex items-center justify-center p-3 rounded-lg bg-surface-2/50 border border-border/20">
+   867→                      <p className="text-xs text-muted-foreground/50">You&apos;re caught up!</p>
+   868→                    </div>
+   869→                  )}
+   870→                </div>
+   871→              </div>
+   872→            )}
+   873→
+   874→            {/* ===== ANIME INFO SECTION ===== */}
+   875→            {!isTheater && (
+   876→              <div className="px-4 py-5 border-b border-border/30">
+   877→                <div className="flex gap-4">
+   878→                  {/* Poster */}
+   879→                  <div className="hidden sm:block shrink-0">
+   880→                    <div className="w-[120px] h-[170px] rounded-lg overflow-hidden border border-border/40 shadow-lg shadow-black/30">
+   881→                      <img src={anime.posterUrl} alt={anime.title} className="w-full h-full object-cover" />
+   882→                    </div>
+   883→                  </div>
+   884→
+   885→                  {/* Info */}
+   886→                  <div className="flex-1 min-w-0">
+   887→                    <h3 className="text-base font-bold mb-2">{anime.title}</h3>
+   888→                    {anime.titleJapanese && (
+   889→                      <p className="text-xs text-muted-foreground mb-2">{anime.titleJapanese}</p>
+   890→                    )}
+   891→
+   892→                    {/* Meta row */}
+   893→                    <div className="flex items-center gap-3 flex-wrap mb-3">
+   894→                      {anime.rating > 0 && (
+   895→                        <div className="flex items-center gap-1">
+   896→                          <Star className="w-3.5 h-3.5 text-amber-400 fill-amber-400" />
+   897→                          <span className="text-xs font-semibold">{anime.rating?.toFixed(1)}</span>
+   898→                          <span className="text-[10px] text-muted-foreground">({(anime.ratingCount || 0).toLocaleString()})</span>
+   899→                        </div>
+   900→                      )}
+   901→                      {anime.type && (
+   902→                        <Badge variant="outline" className="text-[10px] border-border/50 h-5">{anime.type}</Badge>
+   903→                      )}
+   904→                      {anime.studio && (
+   905→                        <span className="text-[11px] text-muted-foreground flex items-center gap-1"><Users className="w-3 h-3" />{anime.studio}</span>
+   906→                      )}
+   907→                      {anime.year > 0 && (
+   908→                        <span className="text-[11px] text-muted-foreground">{anime.year}</span>
+   909→                      )}
+   910→                      {anime.status && (
+   911→                        <Badge variant="secondary" className="text-[10px] h-5">{anime.status}</Badge>
+   912→                      )}
+   913→                    </div>
+   914→
+   915→                    {/* Genres */}
+   916→                    {genreList.length > 0 && (
+   917→                      <div className="flex items-center gap-1.5 flex-wrap mb-3">
+   918→                        {genreList.slice(0, 6).map(g => (
+   919→                          <button
+   920→                            key={g}
+   921→                            onClick={(e) => { e.stopPropagation(); navigate({ page: 'browse', tab: g }); }}
+   922→                            className="px-2 py-0.5 rounded-md text-[10px] font-medium bg-surface-3 text-muted-foreground hover:bg-primary/15 hover:text-primary border border-border/30 transition-colors"
+   923→                          >
+   924→                            {g}
+   925→                          </button>
+   926→                        ))}
+   927→                        {genreList.length > 6 && (
+   928→                          <span className="text-[10px] text-muted-foreground">+{genreList.length - 6} more</span>
+   929→                        )}
+   930→                      </div>
+   931→                    )}
+   932→
+   933→                    {/* Synopsis */}
+   934→                    {anime.synopsis && (
+   935→                      <div>
+   936→                        <p className={`text-xs text-muted-foreground leading-relaxed ${!showDescription && 'line-clamp-2'}`}>
+   937→                          {anime.synopsis}
+   938→                        </p>
+   939→                        {anime.synopsis.length > 150 && (
+   940→                          <button onClick={() => setShowDescription(!showDescription)} className="text-[11px] text-primary hover:underline mt-1 font-medium">
+   941→                            {showDescription ? 'Show less' : 'Read more'}
+   942→                          </button>
+   943→                        )}
+   944→                      </div>
+   945→                    )}
+   946→                  </div>
+   947→                </div>
+   948→              </div>
+   949→            )}
+   950→
+   951→            {/* ===== COMMENTS SECTION ===== */}
+   952→            {!isTheater && (
+   953→              <div className="px-4 py-5">
+   954→                <div className="flex items-center gap-2 mb-4">
+   955→                  <MessageCircle className="w-4 h-4 text-primary" />
+   956→                  <h3 className="text-sm font-bold">Episode Discussion</h3>
+   957→                </div>
+   958→                <CommentSection animeId={anime.id} episodeId={currentEp.id} />
+   959→              </div>
+   960→            )}
+   961→          </div>
+   962→
+   963→          {/* ===== EPISODE LIST SIDEBAR (Desktop) ===== */}
+   964→          {theaterSidebarVisible && (
+   965→            <div className={`${isTheater ? 'w-72 shrink-0 lg:block' : 'w-80 shrink-0 hidden lg:block'} border-l border-border/30`}>
+   966→              <div className="sticky top-[7.5rem]">
+   967→                {/* Sidebar header */}
+   968→                <div className="p-3 border-b border-border/40 bg-[var(--card)]">
+   969→                  <div className="flex items-center justify-between mb-2">
+   970→                    <h3 className="font-bold text-sm flex items-center gap-2">
+   971→                      <List className="w-3.5 h-3.5 text-primary" />
+   972→                      Episodes
+   973→                    </h3>
+   974→                    <div className="flex items-center gap-1.5">
+   975→                      <Badge variant="secondary" className="text-[10px] font-semibold h-5">{episodes.length}</Badge>
+   976→                      {isTheater && (
+   977→                        <Button variant="ghost" size="sm" className="h-6 w-6 p-0 text-muted-foreground hover:text-foreground" onClick={() => setTheaterEpisodesVisible(false)}>
+   978→                          <PanelRightClose className="w-3.5 h-3.5" />
+   979→                        </Button>
+   980→                      )}
+   981→                    </div>
+   982→                  </div>
+   983→
+   984→                  {/* Search */}
+   985→                  <div className="relative">
+   986→                    <Search className="absolute left-2.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-muted-foreground" />
+   987→                    <input
+   988→                      type="text"
+   989→                      placeholder="Search episodes..."
+   990→                      value={epSearchQuery}
+   991→                      onChange={e => setEpSearchQuery(e.target.value)}
+   992→                      className="w-full h-8 pl-8 pr-3 rounded-md bg-surface-2 border border-border/40 text-xs text-foreground placeholder:text-muted-foreground/50 focus:outline-none focus:ring-1 focus:ring-primary/50 focus:border-primary/50 transition-colors"
+   993→                    />
+   994→                  </div>
+   995→                </div>
+   996→
+   997→                {/* Range pagination (for 100+ episodes) */}
+   998→                {ranges.length > 1 && (
+   999→                  <div className="px-3 py-2 border-b border-border/30 bg-surface-1/50">
+  1000→                    <div className="flex items-center gap-1 overflow-x-auto no-scrollbar">
+  1001→                      {ranges.map((r, i) => {
+  1002→                        const hasEps = episodes.some(e => e.episodeNumber >= r.start && e.episodeNumber <= r.end);
+  1003→                        return (
+  1004→                          <button
+  1005→                            key={i}
+  1006→                            onClick={() => setActiveRangeIdx(i)}
+  1007→                            disabled={!hasEps}
+  1008→                            className={`px-2.5 py-1 rounded text-[10px] font-semibold whitespace-nowrap transition-colors ${
+  1009→                              i === activeRangeIdx
+  1010→                                ? 'bg-primary text-primary-foreground'
+  1011→                                : hasEps
+  1012→                                  ? 'bg-surface-3 text-muted-foreground hover:bg-surface-2 hover:text-foreground'
+  1013→                                  : 'bg-surface-3/50 text-muted-foreground/30 cursor-not-allowed'
+  1014→                            }`}
+  1015→                          >
+  1016→                            {r.start}-{r.end}
+  1017→                          </button>
+  1018→                        );
+  1019→                      })}
+  1020→                    </div>
+  1021→                  </div>
+  1022→                )}
+  1023→
+  1024→                {/* Episode list */}
+  1025→                <ScrollArea className="h-[calc(100vh-14rem)]">
+  1026→                  <div className="relative">
+  1027→                    {currentEp && (
+  1028→                      <div className="px-3 pt-2.5 pb-1">
+  1029→                        <span className="text-[9px] font-bold uppercase tracking-[0.15em] text-primary/70">Now Playing</span>
+  1030→                      </div>
+  1031→                    )}
+  1032→                    {filteredEpisodes.map(ep => {
+  1033→                      const isActive = ep.id === currentEp?.id;
+  1034→                      const hist = watchProgress.get(ep.id);
+  1035→                      const progressPct = hist && hist.duration > 0
+  1036→                        ? Math.min(100, (hist.progress / hist.duration) * 100)
+  1037→                        : hist && hist.completed ? 100 : 0;
+  1038→                      return (
+  1039→                        <button
+  1040→                          key={ep.id}
+  1041→                          onClick={() => navigate({ page: 'watch', id: route.id, episodeNumber: String(ep.episodeNumber) })}
+  1042→                          className={`episode-item w-full text-left p-3 flex items-center gap-3 border-b border-border/20 relative ${isActive ? 'active' : ''}`}
+  1043→                          style={isActive ? { borderLeftColor: 'var(--neon-purple)', background: 'rgba(139, 92, 246, 0.08)', boxShadow: 'inset 3px 0 10px -3px rgba(139, 92, 246, 0.35)' } : undefined}
+  1044→                        >
+  1045→                          <div className={`w-9 h-9 rounded-lg flex items-center justify-center shrink-0 text-xs font-bold transition-colors ${
+  1046→                            isActive
+  1047→                              ? 'bg-gradient-to-br from-violet-500 to-purple-600 text-white shadow-[0_0_14px_rgba(139,92,246,0.4)]'
+  1048→                              : hist?.completed
+  1049→                                ? 'bg-emerald-500/15 text-emerald-400 border border-emerald-500/20'
+  1050→                                : 'bg-surface-3 text-muted-foreground hover:bg-surface-2'
+  1051→                          }`}>
+  1052→                            {hist?.completed ? <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2.5}><path strokeLinecap="round" strokeLinejoin="round" d="M5 13l4 4L19 7" /></svg> : ep.episodeNumber}
+  1053→                          </div>
+  1054→                          <div className="flex-1 min-w-0">
+  1055→                            <p className={`text-xs truncate leading-tight ${isActive ? 'font-semibold text-foreground' : 'font-medium text-muted-foreground'}`}>
+  1056→                              {ep.title || `Episode ${ep.episodeNumber}`}
+  1057→                            </p>
+  1058→                            <div className="flex items-center gap-2 mt-1">
+  1059→                              <span className="text-[10px] text-muted-foreground/70">{Math.floor(ep.duration / 60)}m</span>
+  1060→                              {(ep.videoServers?.length || 0) > 0 && (
+  1061→                                <span className="text-[10px] text-muted-foreground/50">{ep.videoServers?.length} server{(ep.videoServers?.length || 0) > 1 ? 's' : ''}</span>
+  1062→                              )}
+  1063→                            </div>
+  1064→                            {hist && !hist.completed && progressPct > 0 && (
+  1065→                              <div className="mt-1.5 h-0.5 bg-surface-3 rounded-full overflow-hidden max-w-[100px]">
+  1066→                                <div className="h-full bg-gradient-to-r from-violet-500 to-purple-500 rounded-full transition-all" style={{ width: `${progressPct}%` }} />
+  1067→                              </div>
+  1068→                            )}
+  1069→                          </div>
+  1070→                          {isActive && (
+  1071→                            <div className="shrink-0 flex items-center gap-1">
+  1072→                              <span className="relative flex h-2 w-2">
+  1073→                                <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-primary opacity-75" />
+  1074→                                <span className="relative inline-flex rounded-full h-2 w-2 bg-primary" />
+  1075→                              </span>
+  1076→                            </div>
+  1077→                          )}
+  1078→                        </button>
+  1079→                      );
+  1080→                    })}
+  1081→                    {filteredEpisodes.length === 0 && (
+  1082→                      <div className="py-8 text-center">
+  1083→                        <p className="text-xs text-muted-foreground">No episodes found</p>
+  1084→                      </div>
+  1085→                    )}
+  1086→                  </div>
+  1087→                </ScrollArea>
+  1088→              </div>
+  1089→            </div>
+  1090→          )}
+  1091→        </div>
+  1092→      </div>
+  1093→
+  1094→      <VideoReportDialog
+  1095→        open={showReport}
+  1096→        onOpenChange={setShowReport}
+  1097→        animeTitle={anime?.title || ''}
+  1098→        episodeNumber={currentEp?.episodeNumber || 0}
+  1099→        serverName={activeServer?.label || ''}
+  1100→        animeId={anime?.id || ''}
+  1101→      />
+  1102→    </div>
+  1103→  );
+  1104→}
+  1105→
+  1106→// ========== Mobile Episode List Component ==========
+  1107→function MobileEpisodeList({
+  1108→  episodes,
+  1109→  filteredEpisodes,
+  1110→  currentEp,
+  1111→  animeId,
+  1112→  watchProgress,
+  1113→  epSearchQuery,
+  1114→  setEpSearchQuery,
+  1115→  ranges,
+  1116→  activeRangeIdx,
+  1117→  setActiveRangeIdx,
+  1118→  navigate,
+  1119→  onClose,
+  1120→}: {
+  1121→  episodes: Episode[];
+  1122→  filteredEpisodes: Episode[];
+  1123→  currentEp: Episode;
+  1124→  animeId: string;
+  1125→  watchProgress: Map<string, { progress: number; completed: boolean; duration: number }>;
+  1126→  epSearchQuery: string;
+  1127→  setEpSearchQuery: (q: string) => void;
+  1128→  ranges: { start: number; end: number }[];
+  1129→  activeRangeIdx: number;
+  1130→  setActiveRangeIdx: (i: number) => void;
+  1131→  navigate: (r: { page: string; id: string; episodeNumber: string }) => void;
+  1132→  onClose: () => void;
+  1133→}) {
+  1134→  return (
+  1135→    <div className="flex flex-col h-full">
+  1136→      <SheetHeader className="px-4 pt-4 pb-3 border-b border-border/40 space-y-0">
+  1137→        <SheetTitle className="text-sm font-bold flex items-center gap-2">
+  1138→          <List className="w-4 h-4 text-primary" />
+  1139→          Episodes
+  1140→          <Badge variant="secondary" className="text-[10px] h-5 ml-auto">{episodes.length}</Badge>
+  1141→        </SheetTitle>
+  1142→      </SheetHeader>
+  1143→
+  1144→      {/* Search */}
+  1145→      <div className="px-4 py-2.5 border-b border-border/30">
+  1146→        <div className="relative">
+  1147→          <Search className="absolute left-2.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-muted-foreground" />
+  1148→          <input
+  1149→            type="text"
+  1150→            placeholder="Search episodes..."
+  1151→            value={epSearchQuery}
+  1152→            onChange={e => setEpSearchQuery(e.target.value)}
+  1153→            className="w-full h-9 pl-8 pr-3 rounded-lg bg-surface-2 border border-border/40 text-sm text-foreground placeholder:text-muted-foreground/50 focus:outline-none focus:ring-1 focus:ring-primary/50 focus:border-primary/50 transition-colors"
+  1154→          />
+  1155→        </div>
+  1156→      </div>
+  1157→
+  1158→      {/* Range pagination */}
+  1159→      {ranges.length > 1 && (
+  1160→        <div className="px-4 py-2 border-b border-border/30">
+  1161→          <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
+  1162→            {ranges.map((r, i) => {
+  1163→              const hasEps = episodes.some(e => e.episodeNumber >= r.start && e.episodeNumber <= r.end);
+  1164→              return (
+  1165→                <button
+  1166→                  key={i}
+  1167→                  onClick={() => setActiveRangeIdx(i)}
+  1168→                  disabled={!hasEps}
+  1169→                  className={`px-3 py-1.5 rounded-md text-xs font-semibold whitespace-nowrap transition-colors ${
+  1170→                    i === activeRangeIdx
+  1171→                      ? 'bg-primary text-primary-foreground'
+  1172→                      : hasEps
+  1173→                        ? 'bg-surface-3 text-muted-foreground hover:bg-surface-2'
+  1174→                        : 'bg-surface-3/50 text-muted-foreground/30 cursor-not-allowed'
+  1175→                  }`}
+  1176→                >
+  1177→                  {r.start}-{r.end}
+  1178→                </button>
+  1179→              );
+  1180→            })}
+  1181→          </div>
+  1182→        </div>
+  1183→      )}
+  1184→
+  1185→      {/* Episodes */}
+  1186→      <ScrollArea className="flex-1">
+  1187→        <div className="divide-y divide-border/20">
+  1188→          {filteredEpisodes.map(ep => {
+  1189→            const isActive = ep.id === currentEp?.id;
+  1190→            const hist = watchProgress.get(ep.id);
+  1191→            const progressPct = hist && hist.duration > 0
+  1192→              ? Math.min(100, (hist.progress / hist.duration) * 100)
+  1193→              : hist && hist.completed ? 100 : 0;
+  1194→            return (
+  1195→              <button
+  1196→                key={ep.id}
+  1197→                onClick={() => {
+  1198→                  navigate({ page: 'watch', id: animeId, episodeNumber: String(ep.episodeNumber) });
+  1199→                  onClose();
+  1200→                }}
+  1201→                className={`w-full text-left p-3.5 flex items-center gap-3 transition-colors ${isActive ? 'bg-primary/10' : 'hover:bg-surface-2 active:bg-surface-3'}`}
+  1202→              >
+  1203→                <div className={`w-10 h-10 rounded-lg flex items-center justify-center shrink-0 text-xs font-bold ${
+  1204→                  isActive
+  1205→                    ? 'bg-gradient-to-br from-violet-500 to-purple-600 text-white shadow-[0_0_14px_rgba(139,92,246,0.4)]'
+  1206→                    : hist?.completed
+  1207→                      ? 'bg-emerald-500/15 text-emerald-400 border border-emerald-500/20'
+  1208→                      : 'bg-surface-3 text-muted-foreground'
+  1209→                }`}>
+  1210→                  {hist?.completed ? <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2.5}><path strokeLinecap="round" strokeLinejoin="round" d="M5 13l4 4L19 7" /></svg> : ep.episodeNumber}
+  1211→                </div>
+  1212→                <div className="flex-1 min-w-0">
+  1213→                  <p className={`text-sm truncate ${isActive ? 'font-semibold text-foreground' : 'font-medium text-muted-foreground'}`}>
+  1214→                    {ep.title || `Episode ${ep.episodeNumber}`}
+  1215→                  </p>
+  1216→                  <div className="flex items-center gap-2 mt-0.5">
+  1217→                    <span className="text-[11px] text-muted-foreground/70">{Math.floor(ep.duration / 60)} min</span>
+  1218→                    {isActive && <Badge variant="secondary" className="text-[9px] h-4 bg-primary/15 text-primary">Playing</Badge>}
+  1219→                  </div>
+  1220→                  {hist && !hist.completed && progressPct > 0 && (
+  1221→                    <div className="mt-1.5 h-1 bg-surface-3 rounded-full overflow-hidden max-w-[140px]">
+  1222→                      <div className="h-full bg-gradient-to-r from-violet-500 to-purple-500 rounded-full" style={{ width: `${progressPct}%` }} />
+  1223→                    </div>
+  1224→                  )}
+  1225→                </div>
+  1226→                {isActive && (
+  1227→                  <div className="shrink-0 w-2 h-2 rounded-full bg-primary animate-pulse shadow-[0_0_8px_rgba(139,92,246,0.8)]" />
+  1228→                )}
+  1229→              </button>
+  1230→            );
+  1231→          })}
+  1232→          {filteredEpisodes.length === 0 && (
+  1233→            <div className="py-12 text-center">
+  1234→              <p className="text-sm text-muted-foreground">No episodes found</p>
+  1235→            </div>
+  1236→          )}
+  1237→        </div>
+  1238→      </ScrollArea>
+  1239→    </div>
+  1240→  );
+  1241→}
