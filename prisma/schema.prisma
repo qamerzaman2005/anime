@@ -1,0 +1,235 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+model User {
+  id           String   @id @default(cuid())
+  email        String   @unique
+  username     String   @unique
+  passwordHash String
+  avatar       String   @default("https://api.dicebear.com/9.x/adventurer/svg?seed=default")
+  bio          String   @default("")
+  role         String   @default("user") // user, moderator, admin, vip
+  theme        String   @default("dark")
+  language     String   @default("en")
+  autoplay     Boolean  @default(true)
+  defaultQuality String @default("720p")
+  notifications Boolean @default(true)
+  totalWatched Int      @default(0)
+  totalHours   Float    @default(0)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  watchHistory WatchHistory[]
+  watchlist    Watchlist[]
+  comments     Comment[]
+  reports      Report[]
+  notifications_db Notification[]
+}
+
+model Anime {
+  id             String   @id @default(cuid())
+  title          String
+  titleJapanese  String   @default("")
+  titleRomaji    String   @default("")
+  synopsis       String   @default("")
+  posterUrl      String   @default("")
+  bannerUrl      String   @default("")
+  type           String   @default("TV") // TV, Movie, OVA, Special, ONA
+  status         String   @default("Airing") // Airing, Completed, Upcoming, Not Yet Aired
+  episodesCount  Int      @default(0)
+  duration       Int      @default(24) // minutes per episode
+  rating         Float    @default(0)
+  ratingCount    Int      @default(0)
+  studio         String   @default("")
+  season         String   @default("") // Winter, Spring, Summer, Fall
+  year           Int      @default(2024)
+  genres         String   @default("") // comma-separated: "Action,Adventure,Fantasy"
+  alternativeTitles String @default("")
+  trailerUrl     String   @default("")
+  jikanId        Int?
+  featured       Boolean  @default(false)
+  trending       Boolean  @default(false)
+  views          Int      @default(0)
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  episodes       Episode[]
+  watchlist      Watchlist[]
+  comments       Comment[]
+}
+
+model Episode {
+  id            String   @id @default(cuid())
+  animeId       String
+  episodeNumber Int
+  title         String   @default("")
+  thumbnailUrl  String   @default("")
+  duration      Int      @default(24) // seconds
+  airedDate     String   @default("")
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  anime         Anime    @relation(fields: [animeId], references: [id], onDelete: Cascade)
+  videoServers  VideoServer[]
+  watchHistory  WatchHistory[]
+  comments      Comment[]
+}
+
+model VideoServer {
+  id            String   @id @default(cuid())
+  episodeId     String
+  label         String   @default("Server 1")
+  url           String
+  type          String   @default("hls") // hls, mp4, embed
+  quality       String   @default("1080p")
+  language      String   @default("japanese") // japanese, english
+  isPrimary     Boolean  @default(false)
+  order         Int      @default(0)
+  isActive      Boolean  @default(true)
+  createdAt     DateTime @default(now())
+
+  episode       Episode  @relation(fields: [episodeId], references: [id], onDelete: Cascade)
+  serverHealth  ServerHealth[]
+}
+
+model WatchHistory {
+  id           String   @id @default(cuid())
+  userId       String
+  episodeId    String
+  progress     Float    @default(0) // seconds watched
+  completed    Boolean  @default(false)
+  watchedAt    DateTime @default(now())
+
+  user         User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  episode      Episode  @relation(fields: [episodeId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, episodeId])
+}
+
+model Watchlist {
+  id           String   @id @default(cuid())
+  userId       String
+  animeId      String
+  status       String   @default("watching") // watching, completed, plan_to_watch, dropped, on_hold, favorites
+  rating       Float?
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  user         User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  anime        Anime    @relation(fields: [animeId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, animeId, status])
+}
+
+model Comment {
+  id           String   @id @default(cuid())
+  userId       String
+  animeId      String?
+  episodeId    String?
+  parentId     String?
+  content      String
+  upvotes      Int      @default(0)
+  downvotes    Int      @default(0)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  user         User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  anime        Anime?   @relation(fields: [animeId], references: [id], onDelete: Cascade)
+  episode      Episode? @relation(fields: [episodeId], references: [id], onDelete: Cascade)
+  parent       Comment? @relation("CommentReplies", fields: [parentId], references: [id], onDelete: Cascade)
+  replies      Comment[] @relation("CommentReplies")
+}
+
+model Report {
+  id           String   @id @default(cuid())
+  reporterId   String
+  targetType   String   // user, comment, episode
+  targetId     String
+  reason       String   @default("")
+  status       String   @default("pending") // pending, resolved, dismissed
+  createdAt    DateTime @default(now())
+
+  reporter     User     @relation(fields: [reporterId], references: [id], onDelete: Cascade)
+}
+
+model Backup {
+  id           String   @id @default(cuid())
+  filename     String
+  size         Int      @default(0)
+  type         String   @default("manual") // auto, manual
+  status       String   @default("success") // success, failed
+  storagePath  String   @default("")
+  createdAt    DateTime @default(now())
+}
+
+model Notification {
+  id           String   @id @default(cuid())
+  userId       String
+  title        String
+  message      String
+  type         String   @default("info") // info, warning, success, error
+  isRead       Boolean  @default(false)
+  createdAt    DateTime @default(now())
+
+  user         User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+}
+
+model ServerHealth {
+  id            String   @id @default(cuid())
+  videoServerId String
+  statusCode    Int      @default(0)
+  responseTime  Int      @default(0) // ms
+  lastChecked   DateTime @default(now())
+  isOnline      Boolean  @default(false)
+
+  videoServer   VideoServer @relation(fields: [videoServerId], references: [id], onDelete: Cascade)
+}
+
+model SiteSettings {
+  id             String   @id @default(cuid())
+  siteName       String   @default("AniVerse")
+  siteDescription String   @default("Your Ultimate Anime Streaming Platform")
+  logoUrl        String   @default("")
+  faviconUrl     String   @default("")
+  contactEmail   String   @default("")
+  twitterUrl     String   @default("")
+  discordUrl     String   @default("")
+  redditUrl      String   @default("")
+  maintenanceMode Boolean @default(false)
+  announcement   String   @default("")
+  donationUrl    String   @default("")
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+}
+
+model JikanImportLog {
+  id           String   @id @default(cuid())
+  animeId      String?
+  jikanId      Int
+  title        String
+  status       String   @default("success") // success, failed, partial
+  details      String   @default("")
+  createdAt    DateTime @default(now())
+}
+
+model Article {
+  id           String   @id @default(cuid())
+  title        String
+  excerpt      String   @default("")
+  content      String   @default("")
+  category     String   @default("News") // News, Feature, Review, Industry, Guide, Seasonal Guide
+  author       String   @default("AniVerse Team")
+  color        String   @default("from-purple-500 to-violet-600") // gradient classes
+  imageUrl     String   @default("")
+  readTime     String   @default("5 min read")
+  published    Boolean  @default(true)
+  order        Int      @default(0)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+}
