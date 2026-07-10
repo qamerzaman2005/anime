@@ -1,0 +1,27 @@
+services:
+  aniverse:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: aniverse-app
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    environment:
+      - DATABASE_URL=file:/app/data/aniverse.db
+      - NODE_ENV=production
+      - PORT=3000
+      - HOSTNAME=0.0.0.0
+      # Set your public URL for OAuth/next-auth (optional)
+      # - NEXTAUTH_URL=https://your-domain.com
+      # - NEXTAUTH_SECRET=your-secret-here
+    volumes:
+      # Persist the SQLite database across container restarts
+      - aniverse-data:/app/data
+    # Uncomment to import your existing DB on first run
+    # (place your custom.db in ./db/ before starting)
+    # - ./db/custom.db:/app/data/aniverse.db:ro
+
+volumes:
+  aniverse-data:
+    driver: local
